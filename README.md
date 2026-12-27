@@ -87,17 +87,20 @@ export OLLAMA_CHAT_MODEL="gemma4:12b"
 export OLLAMA_BASE_URL="http://localhost:11434"
 ```
 
-## 3. Ingest PDFs (Incremental Indexing)
+## 3. Ingest Documents (Incremental Indexing)
 
-Place PDF files in `./pdfs/` and run:
+Supported formats: **PDF** (`.pdf`), **Word** (`.docx`), **PowerPoint** (`.pptx`), **Text** (`.txt`), and **CSV** (`.csv`).
+
+Place your files in `./pdfs/` (or upload them via the Streamlit sidebar) and run:
 
 ```bash
 python ingest.py
 ```
 
-- Uses SHA-256 content hashes to skip unchanged PDFs.
-- Replaces old chunks automatically when a PDF is modified.
-- Removes stale chunks when a PDF is deleted from `./pdfs/`.
+- Uses SHA-256 content hashes to skip unchanged files.
+- Replaces old chunks automatically when a file is modified.
+- Removes stale chunks when a file is deleted from `./pdfs/`.
+- PowerPoint slides are indexed slide-by-slide (including tables) with 1-indexed slide citations.
 
 To clear ChromaDB and re-index all PDFs from scratch:
 
@@ -159,8 +162,8 @@ How it works:
 Features in `app.py`:
 - Live model switcher in the sidebar (`gemma4:12b` vs `phi4-mini:latest`) with automatic memory unloading.
 - Knowledge base metrics (`st.metric`) showing indexed file count and total chunks.
-- Multi-PDF upload directly into `./pdfs/`.
-- One-click **Index New PDFs** (incremental) and **Full Rebuild** controls.
+- Multi-file upload directly into `./pdfs/` (`.pdf`, `.docx`, `.pptx`, `.txt`, `.csv`).
+- One-click **Index New Files** (incremental) and **Full Rebuild** controls.
 - Streaming chat with expandable **Sources** citations showing PDF filenames and page numbers.
 
 ### Interface Comparison

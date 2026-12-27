@@ -6,6 +6,8 @@ langchain-chroma
 langchain-text-splitters
 chromadb
 pypdf
+docx2txt
+python-pptx
 fastapi
 uvicorn[standard]
 python-multipart

@@ -21,6 +21,7 @@ logger = logging.getLogger(__name__)
 PDF_DIR = "./pdfs"
 CHROMA_DIR = "./chroma_db"
 COLLECTION_NAME = "local_pdf_kb"
+SUPPORTED_EXTENSIONS: tuple[str, ...] = (".pdf", ".docx", ".pptx", ".txt", ".csv")
 
 EMBED_MODEL = "qwen3-embedding:0.6b"
 EMBED_NUM_CTX = 2048  # Prevents Ollama from pre-allocating 32K KV cache on 16 GB RAM Macs
@@ -38,7 +39,7 @@ DEFAULT_NUM_CTX = 8192
 CHAT_KEEP_ALIVE = "2m"
 RETRIEVER_K = 4
 
-SYSTEM_PROMPT = (
+STRICT_SYSTEM_PROMPT = (
     "You are a precise assistant answering questions strictly from the provided document context.\n"
     "Follow these rules:\n"
     "1. Answer ONLY using facts explicitly stated in the retrieved context.\n"
@@ -48,15 +49,53 @@ SYSTEM_PROMPT = (
     "4. Be concise, accurate, and clear."
 )
 
-RAG_PROMPT = ChatPromptTemplate.from_messages(
+HYBRID_SYSTEM_PROMPT = (
+    "You are a helpful assistant with access to retrieved document context.\n"
+    "Follow these rules:\n"
+    "1. Prioritize facts from the retrieved context whenever they are relevant to the question.\n"
+    "2. If the context does not cover part or all of the question, you may answer using your general knowledge.\n"
+    "3. Clearly distinguish between information from the documents and information from general knowledge "
+    "(for example, add a short note such as \"Note: Beyond the uploaded documents, based on general knowledge:\").\n"
+    "4. Be concise, accurate, and clear."
+)
+
+# Backwards-compatible alias
+SYSTEM_PROMPT = STRICT_SYSTEM_PROMPT
+
+ANSWER_MODES: list[str] = ["strict", "hybrid"]
+DEFAULT_ANSWER_MODE = "strict"
+
+STRICT_RAG_PROMPT = ChatPromptTemplate.from_messages(
     [
-        ("system", SYSTEM_PROMPT),
+        ("system", STRICT_SYSTEM_PROMPT),
         (
             "human",
             "Context:\n{context}\n\nQuestion: {question}\n\nAnswer:",
         ),
     ]
 )
+
+HYBRID_RAG_PROMPT = ChatPromptTemplate.from_messages(
+    [
+        ("system", HYBRID_SYSTEM_PROMPT),
+        (
+            "human",
+            "Context:\n{context}\n\nQuestion: {question}\n\nAnswer:",
+        ),
+    ]
+)
+
+RAG_PROMPT = STRICT_RAG_PROMPT
+
+
+def resolve_answer_mode(mode: str | None) -> str:
+    """Validate and normalize the requested answer mode ('strict' or 'hybrid')."""
+    selected = (mode or DEFAULT_ANSWER_MODE).strip().lower()
+    if selected not in ANSWER_MODES:
+        raise ValueError(
+            f"Unsupported answer mode '{selected}'. Choose one of: {', '.join(ANSWER_MODES)}"
+        )
+    return selected
 
 
 def resolve_chat_model(chat_model: str | None) -> str:
@@ -192,8 +231,16 @@ def build_rag_chain(
     chat_model: str = DEFAULT_CHAT_MODEL,
     vector_store: Chroma | None = None,
     k: int = RETRIEVER_K,
+    mode: str = DEFAULT_ANSWER_MODE,
 ) -> tuple[Runnable, list[dict[str, Any]]]:
     """Retrieve context once and build a streaming/invokable LCEL RAG chain + citations.
+
+    Args:
+        question: User question.
+        chat_model: Ollama chat model name.
+        vector_store: Optional pre-loaded Chroma vector store.
+        k: Number of top similar chunks to retrieve.
+        mode: 'strict' (documents only) or 'hybrid' (documents + general knowledge).
 
     Returns:
         (chain, sources) where:
@@ -202,12 +249,14 @@ def build_rag_chain(
           - sources is a deduplicated list of {"source": filename, "page": page_number}.
     """
     model_name = resolve_chat_model(chat_model)
+    answer_mode = resolve_answer_mode(mode)
     retriever = get_retriever(vector_store=vector_store, k=k)
     docs = retriever.invoke(question)
     sources = extract_sources(docs)
     context = format_docs(docs)
 
     llm = get_chat_llm(chat_model=model_name)
-    prompt = RAG_PROMPT.partial(context=context, question=question)
+    prompt_template = HYBRID_RAG_PROMPT if answer_mode == "hybrid" else STRICT_RAG_PROMPT
+    prompt = prompt_template.partial(context=context, question=question)
     chain: Runnable = prompt | llm | StrOutputParser()
     return chain, sources

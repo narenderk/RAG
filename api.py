@@ -10,12 +10,14 @@ from pydantic import BaseModel, Field
 
 from ingest import ingest_pdfs
 from rag_core import (
+    DEFAULT_ANSWER_MODE,
     DEFAULT_CHAT_MODEL,
     EMBED_MODEL,
     SUPPORTED_CHAT_MODELS,
     build_rag_chain,
     get_index_stats,
     get_vector_store,
+    resolve_answer_mode,
     resolve_chat_model,
     unload_model,
 )
@@ -38,10 +40,14 @@ class IngestRequest(BaseModel):
 
 
 class AskRequest(BaseModel):
-    question: str = Field(..., min_length=1, description="Question to answer from indexed PDFs.")
+    question: str = Field(..., min_length=1, description="Question to answer from indexed documents.")
     model: str = Field(
         default=DEFAULT_CHAT_MODEL,
         description=f"Chat model to use ({', '.join(SUPPORTED_CHAT_MODELS)}).",
+    )
+    mode: str = Field(
+        default=DEFAULT_ANSWER_MODE,
+        description="Answer mode: 'strict' (documents only) or 'hybrid' (documents + general knowledge).",
     )
     stream: bool = Field(
         default=False,
@@ -57,6 +63,7 @@ class SourceItem(BaseModel):
 class AskResponse(BaseModel):
     answer: str
     model: str
+    mode: str
     sources: list[SourceItem]
 
 
@@ -103,6 +110,7 @@ def ask(request: AskRequest):
 
     try:
         selected_model = resolve_chat_model(request.model)
+        selected_mode = resolve_answer_mode(request.mode)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -116,6 +124,7 @@ def ask(request: AskRequest):
             question=request.question,
             chat_model=selected_model,
             vector_store=vector_store,
+            mode=selected_mode,
         )
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to run RAG pipeline: {exc}") from exc
@@ -135,5 +144,6 @@ def ask(request: AskRequest):
     return AskResponse(
         answer=answer,
         model=selected_model,
+        mode=selected_mode,
         sources=[SourceItem(**src) for src in sources],
     )
