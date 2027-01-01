@@ -1,19 +1,49 @@
-# Local PDF RAG Pipeline
+# Local Document RAG Pipeline
 
-A production-ready local Retrieval-Augmented Generation (RAG) pipeline built with **LangChain**, **Ollama**, and a persistent **ChromaDB** vector store. Optimized for **16 GB Apple Silicon Macs**, featuring incremental SHA-256 PDF indexing, a CLI chat tool, a FastAPI REST server, and a Streamlit web UI with live model switching.
+A production-ready local Retrieval-Augmented Generation (RAG) pipeline built with **LangChain**, **Ollama**, and a persistent **ChromaDB** vector store. Optimized for **16 GB Apple Silicon Macs**, featuring incremental SHA-256 indexing across multiple document formats, a CLI chat tool, a FastAPI REST server, and a Streamlit web UI with live model switching.
+
+## About the Project
+
+### What It Does
+1. **Collects / accepts documents** — `.pdf`, `.docx`, `.pptx`, `.txt`, and `.csv` stored in `pdfs/` (plus `crawl_to_pdf.py` to fetch web pages and save them as PDFs).
+2. **Incrementally indexes them** into a local ChromaDB database (`chroma_db/`) using SHA-256 content hashes so unchanged files are skipped, modified files are replaced, and deleted files are cleaned up.
+3. **Answers questions** from those documents via **3 interfaces** sharing the same core RAG module (`rag_core.py`): a terminal CLI (`ask.py`), a FastAPI REST API (`api.py`), and a Streamlit web UI (`app.py`).
+
+### High-Level Flow
+
+```text
+pdfs/ (PDF, DOCX, PPTX, TXT, CSV)
+   │
+   ▼  ingest.py (SHA-256 dedup + chunking: 1000 chars / 150 overlap)
+chroma_db/  (local vector store using qwen3-embedding:0.6b, num_ctx=2048)
+   │
+   ▼  rag_core.py (top k=4 similarity retrieval + LCEL prompt/chain)
+Ollama Chat Model (gemma4:12b [8192 ctx]  or  phi4-mini:latest [16384 ctx])
+   │
+   ▼
+ask.py (CLI)  |  api.py (FastAPI)  |  app.py (Streamlit UI)
+```
+
+### Notable Design Features
+- **Memory-safe model switching:** Uses `keep_alive="2m"` and explicitly unloads the previous model (`keep_alive=0` via Ollama's `/api/generate`) when toggling between `gemma4:12b` (higher accuracy, `num_ctx=8192`) and `phi4-mini:latest` (faster / lower RAM, `num_ctx=16384`).
+- **Two answer modes:**
+  - `strict` *(default)*: answers only from retrieved document chunks, responding `"I don't have enough information in the documents."` when missing.
+  - `hybrid`: prioritizes retrieved documents first and falls back to general knowledge when missing, clearly noting what goes beyond the uploaded documents.
 
 ## Project Structure
 
 ```text
 .
-├── pdfs/               # Input PDF documents
-├── chroma_db/          # Local persistent ChromaDB storage
+├── pdfs/               # Org-isolated document folders (pdfs/<org_id>/)
+├── chroma_db/          # Local persistent ChromaDB (collection org_<org_id> per org)
+├── data/               # SQLite master config DB (master_config.db)
+├── tenant_db.py        # SQLite CRUD store for multi-tenant organization configs
 ├── requirements.txt    # Python dependencies
-├── rag_core.py         # Shared config, embeddings, vector store, retriever, LCEL chain
-├── ingest.py           # Incremental PDF loader, SHA-256 dedup, chunking & indexing
-├── ask.py              # Interactive streaming CLI chat
-├── api.py              # FastAPI server (/health, /ingest, /ask)
-├── app.py              # Streamlit web UI with live model switcher
+├── rag_core.py         # Shared config, embeddings, per-org vector store, LCEL chain
+├── ingest.py           # Incremental per-org multi-format loader & SHA-256 indexing
+├── ask.py              # Interactive streaming CLI chat (--org <org_id>)
+├── api.py              # FastAPI server (/orgs CRUD, /health, /ingest, /ask)
+├── app.py              # Streamlit UI-first Org Admin Console + Knowledge Base Chat
 ├── crawl_to_pdf.py     # Optional helper to crawl a web page into pdfs/
 └── README.md
 ```
