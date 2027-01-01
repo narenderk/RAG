@@ -1,4 +1,4 @@
-"""Shared configuration, Ollama/ChromaDB loaders, and dynamic LCEL RAG chain builder."""
+"""Shared configuration, Ollama/ChromaDB loaders, and org-scoped LCEL RAG chain builder."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 from typing import Any
 
+import chromadb
 import requests
 from langchain_chroma import Chroma
 from langchain_core.documents import Document
@@ -15,19 +16,30 @@ from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.runnables import Runnable
 from langchain_ollama import ChatOllama, OllamaEmbeddings
 
+from tenant_db import (
+    DEFAULT_ANSWER_MODE,
+    DEFAULT_CHAT_MODEL,
+    DEFAULT_RETRIEVER_K,
+    ORG_COLLECTION_PREFIX,
+    PDF_DIR,
+    get_org,
+    get_org_collection_name,
+    get_org_data_dir,
+    validate_org_id,
+)
+
 logger = logging.getLogger(__name__)
 
 # --- Centralized Configuration ---
-PDF_DIR = "./pdfs"
 CHROMA_DIR = "./chroma_db"
-COLLECTION_NAME = "local_pdf_kb"
+COLLECTION_NAME = "local_pdf_kb"  # Legacy single-tenant collection name
+DEFAULT_ORG_ID = os.getenv("DEFAULT_ORG_ID", "default")
 SUPPORTED_EXTENSIONS: tuple[str, ...] = (".pdf", ".docx", ".pptx", ".txt", ".csv")
 
 EMBED_MODEL = "qwen3-embedding:0.6b"
 EMBED_NUM_CTX = 2048  # Prevents Ollama from pre-allocating 32K KV cache on 16 GB RAM Macs
 
 SUPPORTED_CHAT_MODELS: list[str] = ["gemma4:12b", "phi4-mini:latest"]
-DEFAULT_CHAT_MODEL = os.getenv("OLLAMA_CHAT_MODEL", "gemma4:12b")
 OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 
 # Model-aware context caps optimized for 16 GB Apple Silicon unified memory
@@ -37,7 +49,7 @@ MODEL_NUM_CTX: dict[str, int] = {
 }
 DEFAULT_NUM_CTX = 8192
 CHAT_KEEP_ALIVE = "2m"
-RETRIEVER_K = 4
+RETRIEVER_K = DEFAULT_RETRIEVER_K
 
 STRICT_SYSTEM_PROMPT = (
     "You are a precise assistant answering questions strictly from the provided document context.\n"
@@ -63,7 +75,6 @@ HYBRID_SYSTEM_PROMPT = (
 SYSTEM_PROMPT = STRICT_SYSTEM_PROMPT
 
 ANSWER_MODES: list[str] = ["strict", "hybrid"]
-DEFAULT_ANSWER_MODE = "strict"
 
 STRICT_RAG_PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -122,20 +133,43 @@ def get_embeddings() -> OllamaEmbeddings:
     )
 
 
-def get_vector_store(embeddings: OllamaEmbeddings | None = None) -> Chroma:
-    """Load (or create) the persistent local ChromaDB vector store."""
-    Path(CHROMA_DIR).mkdir(parents=True, exist_ok=True)
+def get_vector_store(
+    org_id: str = DEFAULT_ORG_ID,
+    embeddings: OllamaEmbeddings | None = None,
+    persist_directory: str = CHROMA_DIR,
+) -> Chroma:
+    """Load (or create) the dedicated persistent ChromaDB collection for an organization."""
+    Path(persist_directory).mkdir(parents=True, exist_ok=True)
     embed_fn = embeddings or get_embeddings()
+    collection_name = get_org_collection_name(org_id)
     return Chroma(
-        collection_name=COLLECTION_NAME,
-        persist_directory=CHROMA_DIR,
+        collection_name=collection_name,
+        persist_directory=persist_directory,
         embedding_function=embed_fn,
     )
 
 
-def get_retriever(vector_store: Chroma | None = None, k: int = RETRIEVER_K):
-    """Return a top-k similarity retriever backed by the persistent Chroma store."""
-    store = vector_store or get_vector_store()
+def delete_org_collection(
+    org_id: str,
+    persist_directory: str = CHROMA_DIR,
+) -> bool:
+    """Delete an organization's dedicated ChromaDB collection. Returns True if deleted."""
+    collection_name = get_org_collection_name(org_id)
+    client = chromadb.PersistentClient(path=persist_directory)
+    existing = {c.name for c in client.list_collections()}
+    if collection_name not in existing:
+        return False
+    client.delete_collection(name=collection_name)
+    return True
+
+
+def get_retriever(
+    org_id: str = DEFAULT_ORG_ID,
+    vector_store: Chroma | None = None,
+    k: int = RETRIEVER_K,
+):
+    """Return a top-k similarity retriever strictly scoped to an organization's collection."""
+    store = vector_store or get_vector_store(org_id=org_id)
     return store.as_retriever(search_type="similarity", search_kwargs={"k": k})
 
 
@@ -171,7 +205,7 @@ def unload_model(model_name: str, base_url: str = OLLAMA_BASE_URL) -> bool:
 
 
 def _normalize_page_number(raw_page: Any) -> int | str:
-    """Convert 0-indexed PyPDFLoader page numbers to 1-indexed integers."""
+    """Convert 0-indexed PyPDFLoader/PPTX page numbers to 1-indexed integers."""
     if isinstance(raw_page, int):
         return raw_page + 1
     if isinstance(raw_page, str) and raw_page.isdigit():
@@ -207,9 +241,14 @@ def format_docs(docs: list[Document]) -> str:
     return "\n\n---\n\n".join(formatted_chunks)
 
 
-def get_index_stats(vector_store: Chroma | None = None) -> dict[str, Any]:
-    """Return indexed filenames and total chunk count from ChromaDB."""
-    store = vector_store or get_vector_store()
+def get_index_stats(
+    org_id: str = DEFAULT_ORG_ID,
+    vector_store: Chroma | None = None,
+    persist_directory: str = CHROMA_DIR,
+) -> dict[str, Any]:
+    """Return indexed filenames and total chunk count for a single organization."""
+    tid = validate_org_id(org_id)
+    store = vector_store or get_vector_store(org_id=tid, persist_directory=persist_directory)
     data = store.get(include=["metadatas"])
     metadatas = data.get("metadatas") or []
     indexed_files = sorted(
@@ -220,6 +259,8 @@ def get_index_stats(vector_store: Chroma | None = None) -> dict[str, Any]:
         }
     )
     return {
+        "org_id": tid,
+        "collection_name": get_org_collection_name(tid),
         "indexed_files": indexed_files,
         "file_count": len(indexed_files),
         "total_chunks": len(data.get("ids") or []),
@@ -228,29 +269,28 @@ def get_index_stats(vector_store: Chroma | None = None) -> dict[str, Any]:
 
 def build_rag_chain(
     question: str,
-    chat_model: str = DEFAULT_CHAT_MODEL,
+    org_id: str = DEFAULT_ORG_ID,
+    chat_model: str | None = None,
     vector_store: Chroma | None = None,
-    k: int = RETRIEVER_K,
-    mode: str = DEFAULT_ANSWER_MODE,
+    k: int | None = None,
+    mode: str | None = None,
 ) -> tuple[Runnable, list[dict[str, Any]]]:
-    """Retrieve context once and build a streaming/invokable LCEL RAG chain + citations.
+    """Retrieve context strictly from org_id's collection and build the LCEL RAG chain.
 
-    Args:
-        question: User question.
-        chat_model: Ollama chat model name.
-        vector_store: Optional pre-loaded Chroma vector store.
-        k: Number of top similar chunks to retrieve.
-        mode: 'strict' (documents only) or 'hybrid' (documents + general knowledge).
-
-    Returns:
-        (chain, sources) where:
-          - chain accepts {} or any dict (context/question are pre-bound via partial)
-            and yields/returns str tokens.
-          - sources is a deduplicated list of {"source": filename, "page": page_number}.
+    Omitted chat_model / k / mode values fall back to the organization's saved SQLite config.
     """
-    model_name = resolve_chat_model(chat_model)
-    answer_mode = resolve_answer_mode(mode)
-    retriever = get_retriever(vector_store=vector_store, k=k)
+    tid = validate_org_id(org_id)
+    org_cfg = get_org(tid)
+
+    model_name = resolve_chat_model(
+        chat_model or (org_cfg["default_chat_model"] if org_cfg else DEFAULT_CHAT_MODEL)
+    )
+    answer_mode = resolve_answer_mode(
+        mode or (org_cfg["default_mode"] if org_cfg else DEFAULT_ANSWER_MODE)
+    )
+    top_k = k if k is not None else (org_cfg["retriever_k"] if org_cfg else RETRIEVER_K)
+
+    retriever = get_retriever(org_id=tid, vector_store=vector_store, k=top_k)
     docs = retriever.invoke(question)
     sources = extract_sources(docs)
     context = format_docs(docs)
@@ -260,3 +300,46 @@ def build_rag_chain(
     prompt = prompt_template.partial(context=context, question=question)
     chain: Runnable = prompt | llm | StrOutputParser()
     return chain, sources
+
+
+__all__ = [
+    "ANSWER_MODES",
+    "CHAT_KEEP_ALIVE",
+    "CHROMA_DIR",
+    "COLLECTION_NAME",
+    "DEFAULT_ANSWER_MODE",
+    "DEFAULT_CHAT_MODEL",
+    "DEFAULT_NUM_CTX",
+    "DEFAULT_ORG_ID",
+    "EMBED_MODEL",
+    "EMBED_NUM_CTX",
+    "HYBRID_RAG_PROMPT",
+    "HYBRID_SYSTEM_PROMPT",
+    "MODEL_NUM_CTX",
+    "OLLAMA_BASE_URL",
+    "ORG_COLLECTION_PREFIX",
+    "PDF_DIR",
+    "RAG_PROMPT",
+    "RETRIEVER_K",
+    "STRICT_RAG_PROMPT",
+    "STRICT_SYSTEM_PROMPT",
+    "SUPPORTED_CHAT_MODELS",
+    "SUPPORTED_EXTENSIONS",
+    "SYSTEM_PROMPT",
+    "build_rag_chain",
+    "delete_org_collection",
+    "extract_sources",
+    "format_docs",
+    "get_chat_llm",
+    "get_embeddings",
+    "get_index_stats",
+    "get_num_ctx_for_model",
+    "get_org_collection_name",
+    "get_org_data_dir",
+    "get_retriever",
+    "get_vector_store",
+    "resolve_answer_mode",
+    "resolve_chat_model",
+    "unload_model",
+    "validate_org_id",
+]

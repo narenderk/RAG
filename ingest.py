@@ -1,6 +1,7 @@
-"""Incremental multi-format document ingestion into ChromaDB with SHA-256 deduplication.
+"""Incremental org-scoped multi-format document ingestion into ChromaDB.
 
 Supported formats: .pdf, .docx, .pptx, .txt, .csv
+Each organization writes to its own folder (./pdfs/<org_id>/) and ChromaDB collection (org_<org_id>).
 """
 
 from __future__ import annotations
@@ -20,7 +21,15 @@ from langchain_community.document_loaders import (
 from langchain_core.documents import Document
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 
-from rag_core import CHROMA_DIR, PDF_DIR, SUPPORTED_EXTENSIONS, get_vector_store
+from rag_core import (
+    CHROMA_DIR,
+    DEFAULT_ORG_ID,
+    SUPPORTED_EXTENSIONS,
+    get_org_data_dir,
+    get_vector_store,
+    validate_org_id,
+)
+from tenant_db import list_orgs
 
 CHUNK_SIZE = 1000
 CHUNK_OVERLAP = 150
@@ -103,7 +112,6 @@ def discover_documents(data_dir: Path) -> dict[str, tuple[Path, str]]:
     return discovered
 
 
-# Backwards-compatible alias
 discover_pdfs = discover_documents
 
 
@@ -136,23 +144,16 @@ def _delete_ids_in_batches(vector_store, chunk_ids: list[str], batch_size: int =
         vector_store.delete(ids=chunk_ids[start : start + batch_size])
 
 
-def ingest_pdfs(force_rebuild: bool = False) -> dict[str, Any]:
-    """Incrementally index supported documents (.pdf, .docx, .pptx, .txt, .csv) into ChromaDB.
-
-    Returns a summary dict:
-        {
-            "indexed_files": [...],
-            "skipped_files": [...],
-            "updated_files": [...],
-            "deleted_files": [...],
-            "pages_loaded": int,
-            "chunks_added": int,
-            "total_chunks": int,
-        }
-    """
-    data_dir = Path(PDF_DIR)
-    Path(CHROMA_DIR).mkdir(parents=True, exist_ok=True)
-    vector_store = get_vector_store()
+def ingest_pdfs(
+    org_id: str = DEFAULT_ORG_ID,
+    force_rebuild: bool = False,
+    persist_directory: str = CHROMA_DIR,
+) -> dict[str, Any]:
+    """Incrementally index supported documents for a single organization into its ChromaDB collection."""
+    tid = validate_org_id(org_id)
+    data_dir = get_org_data_dir(tid)
+    Path(persist_directory).mkdir(parents=True, exist_ok=True)
+    vector_store = get_vector_store(org_id=tid, persist_directory=persist_directory)
 
     discovered = discover_documents(data_dir)
     source_hashes, source_ids = _load_existing_index(vector_store)
@@ -162,7 +163,7 @@ def ingest_pdfs(force_rebuild: bool = False) -> dict[str, Any]:
         raw_all_ids = (vector_store.get(include=[]) or {}).get("ids") or []
         ids_to_clear = list(dict.fromkeys(all_existing_ids + raw_all_ids))
         if ids_to_clear:
-            print(f"Force rebuild: clearing {len(ids_to_clear)} existing chunks from ChromaDB...")
+            print(f"[{tid}] Force rebuild: clearing {len(ids_to_clear)} existing chunks...")
             _delete_ids_in_batches(vector_store, ids_to_clear)
         source_hashes = defaultdict(set)
         source_ids = defaultdict(list)
@@ -172,14 +173,15 @@ def ingest_pdfs(force_rebuild: bool = False) -> dict[str, Any]:
     updated_files: list[str] = []
     deleted_files: list[str] = []
 
-    # Remove stale chunks for documents deleted from ./pdfs
     if not force_rebuild:
         for existing_source in sorted(source_ids.keys()):
             if existing_source not in discovered:
                 stale_ids = source_ids[existing_source]
                 _delete_ids_in_batches(vector_store, stale_ids)
                 deleted_files.append(existing_source)
-                print(f"Removed deleted file from index ({len(stale_ids)} chunks): {existing_source}")
+                print(
+                    f"[{tid}] Removed deleted file from index ({len(stale_ids)} chunks): {existing_source}"
+                )
 
     files_to_load: list[tuple[str, Path, str]] = []
     for source, (path, file_hash) in discovered.items():
@@ -187,7 +189,6 @@ def ingest_pdfs(force_rebuild: bool = False) -> dict[str, Any]:
             if source_hashes[source] == {file_hash}:
                 skipped_files.append(source)
                 continue
-            # Content changed: remove old chunks before re-indexing
             old_ids = source_ids[source]
             _delete_ids_in_batches(vector_store, old_ids)
             updated_files.append(source)
@@ -210,6 +211,7 @@ def ingest_pdfs(force_rebuild: bool = False) -> dict[str, Any]:
         pages_loaded += len(docs)
 
         for doc in docs:
+            doc.metadata["org_id"] = tid
             doc.metadata["source"] = source
             doc.metadata["file_hash"] = file_hash
             doc.metadata.setdefault("page", 0)
@@ -218,13 +220,14 @@ def ingest_pdfs(force_rebuild: bool = False) -> dict[str, Any]:
         if chunks:
             vector_store.add_documents(chunks)
             chunks_added += len(chunks)
-            print(f"Indexed {source}: {len(docs)} item(s) -> {len(chunks)} chunks")
+            print(f"[{tid}] Indexed {source}: {len(docs)} item(s) -> {len(chunks)} chunks")
         else:
-            print(f"Skipped empty file (no extractable text): {source}")
+            print(f"[{tid}] Skipped empty file (no extractable text): {source}")
 
     total_chunks = len((vector_store.get(include=[]) or {}).get("ids") or [])
 
     summary = {
+        "org_id": tid,
         "indexed_files": indexed_files,
         "skipped_files": skipped_files,
         "updated_files": updated_files,
@@ -233,7 +236,7 @@ def ingest_pdfs(force_rebuild: bool = False) -> dict[str, Any]:
         "chunks_added": chunks_added,
         "total_chunks": total_chunks,
     }
-    print("\n--- Ingestion Summary ---")
+    print(f"\n--- Ingestion Summary ({tid}) ---")
     print(f"New indexed : {len(indexed_files)} {indexed_files}")
     print(f"Updated     : {len(updated_files)} {updated_files}")
     print(f"Skipped     : {len(skipped_files)} {skipped_files}")
@@ -244,20 +247,43 @@ def ingest_pdfs(force_rebuild: bool = False) -> dict[str, Any]:
     return summary
 
 
+def ingest_all_orgs(force_rebuild: bool = False) -> list[dict[str, Any]]:
+    """Batch-ingest all active organizations registered in the SQLite master config DB."""
+    orgs = list_orgs(include_disabled=False)
+    if not orgs:
+        print("No active organizations found in master config DB.")
+        return []
+    return [ingest_pdfs(org_id=org["org_id"], force_rebuild=force_rebuild) for org in orgs]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(
         description=(
             "Incrementally index supported documents "
-            f"({', '.join(SUPPORTED_EXTENSIONS)}) from ./pdfs into local ChromaDB."
+            f"({', '.join(SUPPORTED_EXTENSIONS)}) per organization into local ChromaDB."
         )
+    )
+    parser.add_argument(
+        "--org",
+        default=None,
+        help=f"Organization ID to index (default: {DEFAULT_ORG_ID}).",
+    )
+    parser.add_argument(
+        "--all",
+        action="store_true",
+        help="Index all active organizations registered in SQLite.",
     )
     parser.add_argument(
         "--rebuild",
         action="store_true",
-        help="Clear the existing ChromaDB collection and re-index all documents from scratch.",
+        help="Clear the target organization's ChromaDB collection and re-index from scratch.",
     )
     args = parser.parse_args()
-    ingest_pdfs(force_rebuild=args.rebuild)
+
+    if args.all:
+        ingest_all_orgs(force_rebuild=args.rebuild)
+    else:
+        ingest_pdfs(org_id=args.org or DEFAULT_ORG_ID, force_rebuild=args.rebuild)
 
 
 if __name__ == "__main__":
