@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import shutil
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from fastapi import FastAPI, Header, HTTPException, Query
@@ -15,6 +18,7 @@ from rag_core import (
     DEFAULT_CHAT_MODEL,
     DEFAULT_RETRIEVER_K,
     EMBED_MODEL,
+    MAX_QUESTION_LENGTH,
     SUPPORTED_CHAT_MODELS,
     build_rag_chain,
     delete_org_collection,
@@ -23,6 +27,7 @@ from rag_core import (
     get_vector_store,
     resolve_answer_mode,
     resolve_chat_model,
+    sanitize_llm_output,
     unload_model,
     validate_org_id,
 )
@@ -36,6 +41,16 @@ from tenant_db import (
     update_org,
 )
 
+ALLOW_HYBRID_MODE = os.getenv("ALLOW_HYBRID_MODE", "true").strip().lower() == "true"
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
+    """Initialize the SQLite master config database on server startup."""
+    init_db()
+    yield
+
+
 app = FastAPI(
     title="Multi-Tenant Local RAG API",
     description=(
@@ -43,15 +58,11 @@ app = FastAPI(
         "SQLite master config, LangChain, Ollama, and per-org ChromaDB collections."
     ),
     version="2.0.0",
+    lifespan=lifespan,
 )
 
 # Track the last active chat model so we can unload it cleanly when switching models.
 _active_chat_model: str | None = None
-
-
-@app.on_event("startup")
-def _startup() -> None:
-    init_db()
 
 
 # --- Pydantic Schemas ---
@@ -85,7 +96,12 @@ class IngestRequest(BaseModel):
 
 
 class AskRequest(BaseModel):
-    question: str = Field(..., min_length=1, description="Question to answer from org documents.")
+    question: str = Field(
+        ...,
+        min_length=1,
+        max_length=MAX_QUESTION_LENGTH,
+        description="Question to answer from org documents.",
+    )
     org_id: str | None = Field(default=None, description="Org ID (or pass X-Org-ID header).")
     model: str | None = Field(
         default=None,
@@ -292,6 +308,12 @@ def ask(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    if selected_mode == "hybrid" and not ALLOW_HYBRID_MODE:
+        raise HTTPException(
+            status_code=403,
+            detail="Hybrid mode is disabled by server policy (ALLOW_HYBRID_MODE=false).",
+        )
+
     if _active_chat_model and _active_chat_model != selected_model:
         unload_model(_active_chat_model)
     _active_chat_model = selected_model
@@ -317,7 +339,7 @@ def ask(
         return StreamingResponse(token_generator(), media_type="text/plain")
 
     try:
-        answer = chain.invoke({})
+        answer = sanitize_llm_output(chain.invoke({}))
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"LLM generation failed: {exc}") from exc
 

@@ -44,6 +44,26 @@ def url_to_filename(url: str) -> str:
     return f"{safe_name[:100] or 'webpage'}.pdf"
 
 
+_HIDDEN_STYLE_PATTERN = re.compile(
+    r"(?:display\s*:\s*none|visibility\s*:\s*hidden|"
+    r"opacity\s*:\s*0(?:\.0+)?(?:\s*;|$)|"
+    r"font-size\s*:\s*0(?:px|pt|em|rem|%)?(?:\s*;|$))",
+    flags=re.IGNORECASE,
+)
+
+
+def _is_hidden_element(tag) -> bool:
+    """Return True if an HTML element appears visually hidden (defense against hidden prompt injection)."""
+    if tag.attrs is None:
+        return False
+    if tag.has_attr("hidden"):
+        return True
+    if str(tag.get("aria-hidden", "")).strip().lower() == "true":
+        return True
+    style = str(tag.get("style", ""))
+    return bool(style and _HIDDEN_STYLE_PATTERN.search(style))
+
+
 def crawl_url(url: str) -> tuple[str, list[tuple[str, str]]]:
     """Fetch a web page and extract its title and structured text blocks."""
     response = requests.get(url, headers=HEADERS, timeout=20)
@@ -52,6 +72,9 @@ def crawl_url(url: str) -> tuple[str, list[tuple[str, str]]]:
     soup = BeautifulSoup(response.text, "html.parser")
     for tag in soup(["script", "style", "noscript", "svg", "iframe"]):
         tag.decompose()
+    for tag in list(soup.find_all(True)):
+        if tag.parent is not None and _is_hidden_element(tag):
+            tag.decompose()
 
     title = (
         soup.title.get_text(strip=True)

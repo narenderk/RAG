@@ -14,12 +14,14 @@ from rag_core import (
     DEFAULT_CHAT_MODEL,
     DEFAULT_RETRIEVER_K,
     EMBED_MODEL,
+    MAX_QUESTION_LENGTH,
     SUPPORTED_CHAT_MODELS,
     build_rag_chain,
     delete_org_collection,
     get_index_stats,
     get_org_data_dir,
     get_vector_store,
+    sanitize_llm_output,
     unload_model,
 )
 from tenant_db import (
@@ -468,11 +470,18 @@ def render_chat_page() -> None:
                     f"Org: `{message.get('org_id', selected_org_id)}` · "
                     f"Model: `{message['model']}` · Mode: `{mode_label}`"
                 )
-            st.markdown(message["content"])
+            st.markdown(
+                sanitize_llm_output(message["content"])
+                if message["role"] == "assistant"
+                else message["content"]
+            )
             if message["role"] == "assistant" and "sources" in message:
                 render_sources(message["sources"])
 
-    if prompt := st.chat_input(f"Ask a question about {org['org_name']}'s documents..."):
+    if prompt := st.chat_input(
+        f"Ask a question about {org['org_name']}'s documents...",
+        max_chars=MAX_QUESTION_LENGTH,
+    ):
         st.session_state.messages.append({"role": "user", "content": prompt})
         with st.chat_message("user"):
             st.markdown(prompt)
@@ -494,7 +503,8 @@ def render_chat_page() -> None:
                     k=org["retriever_k"],
                     mode=active_mode,
                 )
-                response_text = st.write_stream(chain.stream({}))
+                raw_response_text = st.write_stream(chain.stream({}))
+                response_text = sanitize_llm_output(str(raw_response_text))
                 render_sources(sources)
                 st.session_state.messages.append(
                     {

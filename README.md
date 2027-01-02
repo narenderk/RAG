@@ -203,3 +203,23 @@ Features in `app.py`:
 | `ask.py` | Terminal CLI | Quick local Q&A |
 | `api.py` | FastAPI REST API | Integrating RAG into other apps, scripts, or `curl` |
 | `app.py` | Streamlit Web UI | Interactive browser experience with uploads and live model switching |
+
+## 5. Running Tests (On Demand)
+
+The unit test suite in `tests/test_security_hardening.py` uses Python's built-in `unittest` (no extra packages or running Ollama required) to verify prompt-injection hardening and multi-tenant org isolation.
+
+```bash
+# Run all tests
+.venv/bin/python -m unittest discover -s tests -v
+
+# Run only prompt-injection hardening tests
+.venv/bin/python -m unittest tests.test_security_hardening.TestPromptInjectionHardening -v
+
+# Run only multi-tenant isolation tests
+.venv/bin/python -m unittest tests.test_security_hardening.TestMultiTenantIsolation -v
+
+# Run a single test case
+.venv/bin/python -m unittest tests.test_security_hardening.TestPromptInjectionHardening.test_xml_delimiter_escaping_mixed_case -v
+```
+
+*(If `.venv` is already activated, you can replace `.venv/bin/python` with `python`.)*
